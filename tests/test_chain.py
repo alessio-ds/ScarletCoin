@@ -753,6 +753,47 @@ class TestStorage:
         assert chain.storage.coins_of(payload, limit=2, offset=2) == every[2:]
         assert chain.storage.coins_of(payload, limit=2, offset=99) == []
 
+    def test_resolve_outputs_answers_in_bulk_and_remembers(self, chain, key, monkeypatch):
+        """Resolving an input means loading its parent's block.  The explorer
+        does that for every input on every page view, so the lookup has to be
+        batched and cached rather than repeated per input."""
+        mine_and_add(chain, key, count=3)
+        payload = key.public_key().hash160()
+        coins = chain.storage.coins_of(payload)
+        assert len(coins) == 3
+        outpoints = [outpoint for outpoint, _coin in coins]
+        expected = {outpoint: coin.value for outpoint, coin in coins}
+
+        plan = chain.storage.resolve_outputs(outpoints)
+        assert set(plan) == set(outpoints)
+        for outpoint, resolved in plan.items():
+            assert resolved is not None
+            _type, resolved_payload, value = resolved
+            assert resolved_payload == payload
+            assert value == expected[outpoint]
+
+        # An unknown parent is reported as unknown, not invented.
+        missing = OutPoint(b"\x00" * 32, 0)
+        assert chain.storage.resolve_outputs([missing])[missing] is None
+
+        # A second ask must not touch the chain: the answers are remembered.
+        def explode(*args, **kwargs):  # pragma: no cover - only runs on failure
+            raise AssertionError("resolve_outputs re-read a cached parent")
+
+        monkeypatch.setattr(chain.storage, "get_block", explode)
+        assert chain.storage.resolve_outputs(outpoints) == plan
+
+    def test_resolve_outputs_cache_is_bounded(self, chain, key, monkeypatch):
+        """The cache is an LRU with a hard ceiling, so a crawler walking the
+        chain cannot grow it without limit."""
+        import scarletcoin.core.storage as storage_module
+
+        monkeypatch.setattr(storage_module, "OUTPUT_CACHE_SIZE", 2)
+        mine_and_add(chain, key, count=6)
+        for outpoint, _coin in chain.storage.coins_of(key.public_key().hash160()):
+            chain.storage.resolve_outputs([outpoint])
+        assert len(chain.storage._output_cache) <= 2
+
     def test_count_transactions_uses_the_block_tx_count(self, chain, key):
         """The explorer's TPS count must not scan every indexed transaction."""
         mine_and_add(chain, key, count=3)

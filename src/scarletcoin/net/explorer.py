@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from html import escape
 from typing import TYPE_CHECKING
 
-from scarletcoin.core.transaction import Transaction
+from scarletcoin.core.transaction import OUTPUT_P2SH, Transaction
 from scarletcoin.crypto.keys import Address, InvalidKeyError
 from scarletcoin.units import format_amount, format_bytes
 
@@ -613,15 +613,24 @@ def _blocks_page(server: RpcServer, query: dict[str, list[str]]) -> str:
 def _transaction_rows(server: RpcServer, transaction: Transaction) -> str:
     node = server.node
     version = node.params.address_version
+    script_version = node.params.script_address_version
     inputs: list[list[Cell]] = []
+    # Resolve every input's source in one go.  Doing it one input at a time
+    # meant one block load per input, which is what made a transaction page
+    # cost most of a second under a crawler; the storage layer batches the
+    # lookups and remembers the answers, so a re-read page is nearly free.
+    spendable = [
+        txin.prevout for txin in transaction.inputs[:MAX_INPUT_ROWS] if not txin.prevout.is_null
+    ]
+    sources = node.storage.resolve_outputs(spendable)
     for index, txin in enumerate(transaction.inputs):
         if index >= MAX_INPUT_ROWS:
             break
         if txin.prevout.is_null:
             inputs.append([_html(_tag("coinbase", "warn")), _text(""), _text("")])
             continue
-        parent = node.chain.get_transaction(txin.prevout.txid)
-        if parent is None:
+        output = sources.get(txin.prevout)
+        if output is None:
             inputs.append(
                 [
                     _html(_tx_link(txin.prevout.txid[::-1].hex())),
@@ -630,8 +639,9 @@ def _transaction_rows(server: RpcServer, transaction: Transaction) -> str:
                 ]
             )
             continue
-        output = parent[0].outputs[txin.prevout.index]
-        source = _address_link(str(output.address(version))) + " &nbsp; " + _amount(output.value)
+        output_type, payload, value = output
+        address_version = script_version if output_type == OUTPUT_P2SH else version
+        source = _address_link(str(Address(address_version, payload))) + " &nbsp; " + _amount(value)
         inputs.append(
             [
                 _html(_tx_link(txin.prevout.txid[::-1].hex())),

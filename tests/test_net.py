@@ -893,6 +893,42 @@ class TestExplorer:
         # Only the capped inputs are resolved to a parent transaction link.
         assert markup.count('href="/tx/') == MAX_INPUT_ROWS
 
+    def test_a_transaction_page_still_names_the_coin_each_input_spends(self, rpc, key):
+        """The batched lookup exists to make this cheap, not to drop it: the
+        page must still show where every input's money came from."""
+        node, server, client = rpc
+        client.call("generate", 3, str(key.address(REGTEST.address_version)))
+        coins = node.storage.coins_of(key.public_key().hash160())
+        assert coins
+        outpoint, _coin = coins[0]
+        status, body = self._get(server.url + f"/tx/{outpoint.txid[::-1].hex()}")
+        assert status == 200
+        assert "Outputs" in body
+        assert str(key.address(REGTEST.address_version)) in body
+
+    def test_a_crawler_is_throttled_rather_than_allowed_to_queue(self, rpc):
+        """Rendering is CPU-bound and Python threads do not run in parallel, so
+        a crawler asking faster than pages can be built must be answered 429
+        instead of being queued; queueing is what pins the node."""
+        from scarletcoin.net import rpc as rpc_module
+
+        _node, server, _client = rpc
+        held = []
+        try:
+            # Take every render slot, as though that many pages were in flight.
+            for _ in range(rpc_module.MAX_CONCURRENT_RENDERS):
+                assert server._render_slots.acquire(blocking=False)
+                held.append(True)
+            status, body = self._get(server.url + "/")
+            assert status == 429
+            assert "too many pages" in body
+        finally:
+            for _ in held:
+                server._render_slots.release()
+        # With the slots free again the page is served normally.
+        status, _body = self._get(server.url + "/")
+        assert status == 200
+
     def test_a_pruned_block_says_so_instead_of_looking_missing(self, rpc, key):
         node, server, client = rpc
         client.call("generate", 20, str(key.address(REGTEST.address_version)))

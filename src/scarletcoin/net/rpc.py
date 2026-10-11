@@ -18,6 +18,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
@@ -89,6 +90,20 @@ PUBLIC_METHODS = frozenset(
 MINING_METHODS = frozenset({"getblocktemplate", "submitblock", "createauxblock", "submitauxblock"})
 
 MAX_BODY = 8 * 1024 * 1024
+
+#: How many explorer pages may be rendered at once.
+#:
+#: Rendering is CPU-bound and Python's threads do not run in parallel, so a
+#: crawler asking for pages faster than they can be built does not get served
+#: faster: it queues, and every queued request makes every other request slower
+#: until the node is pinned and real users are starved.  Past this many
+#: in flight the server answers ``429`` immediately instead of queueing, which
+#: costs nothing and keeps the node answering.  A person clicking around never
+#: has this many pages open; a crawler will see 429s, which is the point.
+MAX_CONCURRENT_RENDERS = 8
+
+#: How long a caller should wait before retrying a throttled page, in seconds.
+RETRY_AFTER_SECONDS = 5
 
 
 class RpcError(Exception):
@@ -666,6 +681,7 @@ class RpcServer:
         self.cors = node.config.resolved_rpc_cors if cors is None else cors
         """Value of the ``Access-Control-Allow-Origin`` header, or ``None``."""
         self.methods = build_methods(node)
+        self._render_slots = threading.BoundedSemaphore(MAX_CONCURRENT_RENDERS)
         self._server = ThreadingHTTPServer((host, port), self._make_handler())
         self._server.daemon_threads = True
         self._thread: threading.Thread | None = None
@@ -888,11 +904,41 @@ class RpcServer:
                             "text/plain; version=0.0.4; charset=utf-8",
                         )
                         return
-                    markup = explorer.render(server, path, query)
+                    markup = self._render(server, path, query)
+                    if markup is None:
+                        return
                 except explorer.NotFound as exc:
                     self._html(explorer.render_error(server, str(exc)), HTTPStatus.NOT_FOUND)
                     return
                 self._html(markup)
+
+            def _render(
+                self, server: RpcServer, path: str, query: dict[str, list[str]]
+            ) -> str | None:
+                """Render a page, or throttle the caller if too many are running.
+
+                Returns ``None`` when the caller was answered with ``429`` and
+                nothing more should be sent.
+                """
+                if not server._render_slots.acquire(blocking=False):
+                    # Answer immediately rather than waiting our turn: a queued
+                    # request is work the node has already lost, and the caller
+                    # is better off retrying in a moment.
+                    self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Retry-After", str(RETRY_AFTER_SECONDS))
+                    body = b"too many pages are being rendered; try again shortly\n"
+                    self.send_header("Content-Length", str(len(body)))
+                    self._send_cors_headers()
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        with suppress(BrokenPipeError, ConnectionResetError, TimeoutError):
+                            self.wfile.write(body)
+                    return None
+                try:
+                    return explorer.render(server, path, query)
+                finally:
+                    server._render_slots.release()
 
             def do_HEAD(self) -> None:
                 self.do_GET()

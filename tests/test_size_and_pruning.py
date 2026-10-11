@@ -81,8 +81,12 @@ class TestChainSize:
         first = chain.storage.size_stats()["chain_bytes"]
         assert chain.storage.size_stats()["chain_bytes"] == first
         mine_and_add(chain, key, count=1)
-        # Storing a block drops the cache, so the next answer is the new size.
-        assert chain.storage.size_stats()["chain_bytes"] > first
+        # Measuring reads every stored block, so a new block does not force a
+        # rescan: the answer stands until it ages out.  A caller that needs the
+        # current figure asks for it with max_age=0.
+        assert chain.storage.size_stats()["chain_bytes"] == first
+        fresh = chain.storage.size_stats(max_age=0.0)["chain_bytes"]
+        assert fresh > first
 
     def test_disk_size_counts_the_write_ahead_log(self, tmp_path, key):
         storage = Storage(tmp_path / "chain.sqlite3")

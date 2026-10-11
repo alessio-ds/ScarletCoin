@@ -201,3 +201,46 @@ for it with `max_age=0`.
 ## Upgrading
 
 No consensus change, no chain change, no wallet-file change.
+
+# ScarletCoin 2.7.7
+
+## A crawler can no longer queue the node into the ground
+
+Rendering a page is CPU-bound and CPython threads do not run in parallel, so a
+crawler asking for pages faster than they can be built is not served faster: it
+queues, and every queued request makes every other request slower until the node
+is pinned and real users are starved. Measured on the live node, a transaction
+page costs about 15 ms of real work but 200-500 ms of wall time, because it is
+waiting for the CPU rather than using it.
+
+The server now renders at most `MAX_CONCURRENT_RENDERS` (8) pages at once and
+answers `429 Too Many Requests` with a `Retry-After` header past that, instead
+of accepting work it cannot do. A person clicking around never has eight pages
+in flight; a crawler now gets throttled rather than starving everyone else.
+
+## Resolving a transaction's inputs is batched and remembered
+
+The transaction page names the address and amount behind every input, which
+means finding each input's parent transaction and loading *its* block: one block
+load per input, repeated on every page view, up to `MAX_INPUT_ROWS` per page.
+
+`Storage.resolve_outputs` now answers the whole set at once — one indexed lookup
+for all the parent transactions, one load per distinct block, and an LRU of
+resolved parents, since a confirmed transaction's outputs never change. It is
+bounded by `OUTPUT_CACHE_SIZE` (8,192 parents) and holds only
+`(type, payload, value)` tuples, not whole transactions.
+
+On a copy of the live chain this took a cold transaction page from 2.0 ms to
+0.3 ms and cut the cold path from three block loads to one.
+
+## The chain size is no longer measured per block
+
+`size_stats` sums `LENGTH(raw)` over every stored block. It was cached for five
+seconds but invalidated on every block, so a node being polled with `getinfo`
+rescanned the whole chain once per block — 2.2 seconds of full-table read on the
+live chain. The measurement now stands for `SIZE_CACHE_SECONDS` (60), and
+callers that need it current (a prune) ask with `max_age=0`.
+
+## Upgrading
+
+No consensus change, no chain change, no wallet-file change.

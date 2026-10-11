@@ -79,6 +79,15 @@ BLOCK_CACHE_SIZE = 256
 #: for itself on the machines that run this node.
 BLOCK_CACHE_MAX_BYTES = 16 * 1024 * 1024  # 16 MB serialised, ~55 MB resident
 
+#: How many resolved transaction inputs :meth:`Storage.resolve_outputs` keeps.
+#: Resolving one input means loading the block its parent transaction lives in,
+#: so a consolidation transaction with a hundred inputs costs a hundred block
+#: loads, and the explorer repeats that on every page view.  A confirmed
+#: transaction's outputs never change, so the answer is worth remembering: each
+#: entry is a couple of small tuples, orders of magnitude smaller than the
+#: rendered page it saves recomputing.
+OUTPUT_CACHE_SIZE = 8_192
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -302,6 +311,24 @@ def _blob_to_work(blob: bytes) -> int:
     return int.from_bytes(blob, "big")
 
 
+def _parent_outputs(transaction: Transaction) -> tuple[tuple[int, bytes, int], ...]:
+    """Return ``(type, payload, value)`` for every output of ``transaction``.
+
+    Only the three fields the explorer needs to describe a spent coin are kept,
+    so the resolution cache holds tuples rather than whole transactions.
+    """
+    return tuple((output.type, output.payload, output.value) for output in transaction.outputs)
+
+
+def _pick_output(
+    outputs: tuple[tuple[int, bytes, int], ...] | None, index: int
+) -> tuple[int, bytes, int] | None:
+    """Return the output at ``index``, or ``None`` when it is not known."""
+    if outputs is None or index >= len(outputs):
+        return None
+    return outputs[index]
+
+
 class Storage:
     """A thread-safe SQLite-backed store for chain data."""
 
@@ -315,6 +342,9 @@ class Storage:
         self._size_measured_at = 0.0
         self._block_cache: OrderedDict[bytes, Block] = OrderedDict()
         self._block_cache_bytes = 0
+        self._output_cache: OrderedDict[bytes, tuple[tuple[int, bytes, int], ...] | None] = (
+            OrderedDict()
+        )
         self._connection = sqlite3.connect(
             str(self.path), check_same_thread=False, isolation_level=None, timeout=30.0
         )
@@ -632,6 +662,72 @@ class Storage:
                 _, old = self._block_cache.popitem(last=False)
                 self._block_cache_bytes -= old.size()
         return block
+
+    def resolve_outputs(
+        self, outpoints: Iterable[OutPoint]
+    ) -> dict[OutPoint, tuple[int, bytes, int] | None]:
+        """Resolve spent outpoints to the ``(type, payload, value)`` they paid.
+
+        The explorer shows the address and amount behind every input, which
+        means finding the transaction that created it and loading *its* block.
+        Doing that one input at a time made a transaction page with a hundred
+        inputs cost a hundred block loads.  This does it in bulk instead: one
+        indexed lookup for all the parent transactions, one load per distinct
+        block, and a cache for the parents already seen, since a confirmed
+        transaction's outputs never change.
+
+        ``None`` means the parent is unknown to this node (pruned, or a
+        transaction from before the node synced), and the caller should say so
+        rather than pretend the input does not exist.
+        """
+        wanted = list(dict.fromkeys(outpoints))
+        resolved: dict[OutPoint, tuple[int, bytes, int] | None] = {}
+        missing: list[OutPoint] = []
+        with self._lock:
+            for outpoint in wanted:
+                if outpoint.txid in self._output_cache:
+                    self._output_cache.move_to_end(outpoint.txid)
+                    resolved[outpoint] = _pick_output(
+                        self._output_cache[outpoint.txid], outpoint.index
+                    )
+                else:
+                    missing.append(outpoint)
+
+        if missing:
+            parent_txids = list(dict.fromkeys(outpoint.txid for outpoint in missing))
+            placeholders = ",".join("?" for _ in parent_txids)
+            rows = self._query(
+                f"SELECT txid, block_hash, position FROM tx_location"
+                f" WHERE txid IN ({placeholders})",
+                tuple(parent_txids),
+            )
+            locations = {
+                bytes(row["txid"]): (bytes(row["block_hash"]), int(row["position"])) for row in rows
+            }
+            # One load per distinct block, not per input: a consolidation sweep
+            # usually spends several coins that were created in the same block.
+            blocks: dict[bytes, Block | None] = {}
+            for block_hash, _position in locations.values():
+                if block_hash not in blocks:
+                    blocks[block_hash] = self.get_block(block_hash)
+            outputs_by_txid: dict[bytes, tuple[tuple[int, bytes, int], ...] | None] = {}
+            for txid, (block_hash, position) in locations.items():
+                block = blocks.get(block_hash)
+                parent = None
+                if block is not None and position < len(block.transactions):
+                    parent = _parent_outputs(block.transactions[position])
+                outputs_by_txid[txid] = parent
+            with self._lock:
+                for txid, outputs in outputs_by_txid.items():
+                    self._output_cache[txid] = outputs
+                    self._output_cache.move_to_end(txid)
+                while len(self._output_cache) > OUTPUT_CACHE_SIZE:
+                    self._output_cache.popitem(last=False)
+            for outpoint in missing:
+                resolved[outpoint] = _pick_output(
+                    outputs_by_txid.get(outpoint.txid), outpoint.index
+                )
+        return resolved
 
     def set_in_chain(self, block_hash: bytes, in_chain: bool) -> None:
         """Mark a block as being on (or off) the active chain."""
